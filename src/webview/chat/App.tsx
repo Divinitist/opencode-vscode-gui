@@ -3,9 +3,20 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './App.css';
 
+interface TokenUsage {
+  total?: number;
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cache?: { read?: number; write?: number };
+}
+
 interface Session {
   id: string;
   title?: string;
+  tokens?: TokenUsage;
+  cost?: number;
+  model?: { id: string };
 }
 
 interface Part {
@@ -22,6 +33,8 @@ interface ChatMsg {
   aborted?: boolean;
   model?: string;
   provider?: string;
+  cost?: number;
+  tokens?: TokenUsage;
   stats?: { tokensIn?: number; tokensOut?: number; cost?: number };
 }
 
@@ -73,7 +86,10 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(true);
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const sessionsRef = useRef<Session[]>([]);
+  const [currentSessionId, setCurrentSessionId_] = useState<string | null>(null);
+  const currentSessionIdRef = useRef<string | null>(null);
+  const setCurrentSessionId = (v: string | null) => { currentSessionIdRef.current = v; setCurrentSessionId_(v); };
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
@@ -81,12 +97,45 @@ export function App() {
   const [cmdIdx, setCmdIdx] = useState(0);
   const [thinkingVisible, setThinkingVisible] = useState(true);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const providersRef = useRef<ProviderInfo[]>([]);
   const [defaultModels, setDefaultModels] = useState<Record<string, string>>({});
   const [agents, setAgents] = useState<{ id: string; name?: string }[]>([]);
   const [selectedAgent, setSelectedAgent_] = useState(() => (vscodeApi.getState() as any)?.agent || 'default');
   const [selectedProvider, setSelectedProvider_] = useState(() => (vscodeApi.getState() as any)?.provider || '');
   const [selectedModel, setSelectedModel_] = useState(() => (vscodeApi.getState() as any)?.model || '');
   const [sessionTokenInfo, setSessionTokenInfo] = useState<string>('');
+  const sessionContextTokensRef = useRef<Record<string, { tokens: number; cost?: number; modelId?: string }>>({});
+  const fmt = (n: number) => n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n);
+  const updateSessionTokenInfo = useCallback((ti: number, cst?: number, modelId?: string) => {
+    let ctxLimit: number | undefined;
+    const sid = currentSessionIdRef.current;
+    const mid = modelId || (sid ? sessionsRef.current.find(x => x.id === sid)?.model?.id : undefined);
+    if (mid && providersRef.current.length > 0) {
+      for (const p of providersRef.current) {
+        const items: any[] = Array.isArray(p.models) ? p.models : Object.values(p.models ?? {});
+        const m = items.find((x: any) => (x.id || x) === mid);
+        if (m?.limit?.context) { ctxLimit = m.limit.context; break; }
+      }
+    }
+    let text = fmt(ti);
+    if (ctxLimit && ti > 0) text += ` (${Math.round(ti / ctxLimit * 100)}%)`;
+    text += ` $${typeof cst === 'number' ? cst.toFixed(2) : '0.00'}`;
+    setSessionTokenInfo(text);
+  }, []);
+  const updateTokenInfoForSession = useCallback((session: Session) => {
+    const context = sessionContextTokensRef.current[session.id];
+    if (context) {
+      updateSessionTokenInfo(context.tokens, context.cost ?? session.cost, context.modelId ?? session.model?.id);
+      return;
+    }
+    updateSessionTokenInfo(session.tokens?.total ?? session.tokens?.input ?? 0, session.cost, session.model?.id);
+  }, [updateSessionTokenInfo]);
+  useEffect(() => {
+    if (currentSessionId) {
+      const s = sessionsRef.current.find(s => s.id === currentSessionId);
+      if (s) updateTokenInfoForSession(s);
+    }
+  }, [providers]); // eslint-disable-line
   const saveState = (patch: Record<string, string>) => vscodeApi.setState({ ...(vscodeApi.getState() as Record<string, string> || {}), ...patch });
   const setSelectedAgent = (v: string) => { setSelectedAgent_(v); saveState({ agent: v }); };
   const setSelectedProvider = (v: string) => { setSelectedProvider_(v); saveState({ provider: v }); };
@@ -101,12 +150,25 @@ export function App() {
     { name: 'new', desc: 'Start a new session (alias: /clear)' },
     { name: 'clear', desc: 'Start a new session' },
     { name: 'thinking', desc: 'Toggle thinking block visibility' },
-    { name: 'sessions', desc: 'List and switch sessions' },
+    { name: 'sessions', desc: 'List and switch sessions (aliases: /resume, /continue)' },
     { name: 'undo', desc: 'Undo last message' },
     { name: 'redo', desc: 'Redo last undone message' },
     { name: 'init', desc: 'Initialize project AGENTS.md' },
     { name: 'connect', desc: 'Add a provider' },
-    { name: 'export', desc: 'Export conversation' },
+    { name: 'export', desc: 'Export conversation to Markdown' },
+    { name: 'compact', desc: 'Compact the current session (alias: /summarize)' },
+    { name: 'summarize', desc: 'Compact the current session' },
+    { name: 'details', desc: 'Toggle tool execution details' },
+    { name: 'editor', desc: 'Open external editor for composing messages' },
+    { name: 'exit', desc: 'Exit OpenCode (aliases: /quit, /q)' },
+    { name: 'quit', desc: 'Exit OpenCode' },
+    { name: 'q', desc: 'Exit OpenCode' },
+    { name: 'models', desc: 'List available models' },
+    { name: 'share', desc: 'Share current session' },
+    { name: 'unshare', desc: 'Unshare current session' },
+    { name: 'themes', desc: 'List available themes' },
+    { name: 'resume', desc: 'List and switch sessions' },
+    { name: 'continue', desc: 'List and switch sessions' },
   ], []);
 
   const filteredCommands = useMemo(() => {
@@ -131,13 +193,27 @@ export function App() {
           }
           break;
 
-        case 'chat:sessions':
-          setSessions(Array.isArray(msg.sessions) ? msg.sessions : []);
+        case 'chat:sessions': {
+          const list = Array.isArray(msg.sessions) ? msg.sessions : [];
+          sessionsRef.current = list;
+          setSessions(list);
+          const sid = currentSessionIdRef.current;
+          if (sid) {
+            const s = list.find((s: any) => s.id === sid);
+            if (s) updateTokenInfoForSession(s);
+          }
           break;
+        }
 
         case 'chat:config': {
           const cfg = msg.config as any;
-          if (cfg?.providers) setProviders(cfg.providers);
+          if (cfg?.providers) {
+            const sorted = [...cfg.providers].sort((a: any, b: any) =>
+              (a.name || a.id || '').localeCompare(b.name || b.id || '')
+            );
+            providersRef.current = sorted;
+            setProviders(sorted);
+          }
           if (cfg?.default) setDefaultModels(cfg.default);
           break;
         }
@@ -150,17 +226,27 @@ export function App() {
         }
 
         case 'chat:sessionInfo': {
-          const p = msg.properties as Record<string, unknown> | undefined;
+          const p = msg.properties as any;
           if (p) {
-            const parts: string[] = [];
-            if (p.model) parts.push(String(p.model));
-            if (p.agent) parts.push(`agent:${p.agent}`);
-            const ti = p.tokensIn ?? p.tokens_input ?? p.input_tokens ?? p.promptTokens;
-            const to = p.tokensOut ?? p.tokens_output ?? p.output_tokens ?? p.completionTokens;
-            if (ti != null || to != null) {
-              parts.push(`tokens:${ti ?? '?'}→${to ?? '?'}`);
+            const tokenCount = p.tokens?.total
+              ?? p.total
+              ?? p.tokensIn
+              ?? p.tokens_input
+              ?? p.input_tokens
+              ?? p.promptTokens
+              ?? 0;
+            let mid: string | undefined;
+            if (typeof p.model === 'string') mid = p.model;
+            else if (p.model?.modelID) mid = p.model.modelID;
+            else if (p.model?.id) mid = p.model.id;
+            if (msg.sessionId) {
+              sessionContextTokensRef.current[msg.sessionId] = {
+                tokens: Number(tokenCount),
+                cost: typeof p.cost === 'number' ? p.cost : undefined,
+                modelId: mid,
+              };
             }
-            if (parts.length > 0) setSessionTokenInfo(parts.join(' · '));
+            updateSessionTokenInfo(Number(tokenCount), p.cost, mid);
           }
           break;
         }
@@ -168,6 +254,8 @@ export function App() {
         case 'chat:sessionCreated':
           setCurrentSessionId(msg.sessionId);
           setMessages([]);
+          sessionContextTokensRef.current[msg.sessionId] = { tokens: 0, cost: 0 };
+          updateSessionTokenInfo(0, 0);
           break;
 
         case 'chat:messages': {
@@ -180,10 +268,26 @@ export function App() {
                 done: true,
                 model: m.model,
                 provider: m.provider,
+                cost: m.cost,
+                tokens: m.tokens,
                 stats: m.stats,
               }))
             : [];
-          setMessages(msgs);
+          if (msg.sessionId === currentSessionIdRef.current) setMessages(msgs);
+          const latestWithTokens = [...msgs].reverse().find((m) => m.tokens && (m.tokens.total != null || m.tokens.input != null));
+          if (msg.sessionId && latestWithTokens?.tokens) {
+            const tokenCount = latestWithTokens.tokens.total ?? latestWithTokens.tokens.input ?? 0;
+            const session = sessionsRef.current.find((s) => s.id === msg.sessionId);
+            const cost = latestWithTokens.cost ?? session?.cost;
+            sessionContextTokensRef.current[msg.sessionId] = {
+              tokens: tokenCount,
+              cost,
+              modelId: latestWithTokens.model,
+            };
+            if (msg.sessionId === currentSessionIdRef.current) {
+              updateSessionTokenInfo(tokenCount, cost, latestWithTokens.model);
+            }
+          }
           break;
         }
 
@@ -295,7 +399,10 @@ export function App() {
     setCurrentSessionId(id);
     setMessages([]);
     vscodeApi.postMessage({ type: 'chat:selectSession', sessionId: id });
-  }, []);
+    // Update token info from cached session data
+    const s = sessions.find((s) => s.id === id);
+    if (s) updateTokenInfoForSession(s);
+  }, [sessions, updateTokenInfoForSession]);
 
   const handleDeleteSession = useCallback((id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -365,6 +472,57 @@ export function App() {
         break;
       case 'export':
         vscodeApi.postMessage({ type: 'chat:exportSession', sessionId: currentSessionId });
+        break;
+      case 'compact':
+      case 'summarize':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/compact\` in the TUI to compact the session. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'details':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/details\` in the TUI to toggle tool execution details. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'editor':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/editor\` in the TUI to open external editor. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'exit':
+      case 'quit':
+      case 'q':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/exit\` in the TUI or close this panel to exit.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'models':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/models\` in the TUI to list and select models. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'share':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/share\` in the TUI to share this session. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'unshare':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/unshare\` in the TUI to unshare this session. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
+        break;
+      case 'themes':
+        setMessages((prev) => [
+          ...prev,
+          { id: `info-${Date.now()}`, role: 'assistant', parts: [{ type: 'text', text: 'Run \`/themes\` in the TUI to list and select themes. Not available in chat panel yet.' }], timestamp: Date.now(), done: true },
+        ]);
         break;
       default:
         setMessages((prev) => [
@@ -503,51 +661,6 @@ export function App() {
         </div>
       )}
 
-      <div className="chat-controls">
-        <div className="ctrl-group">
-          <button
-            className={`ctrl-btn ${selectedAgent === 'default' ? 'active' : ''}`}
-            onClick={() => setSelectedAgent('default')}
-            title="Build mode - makes changes"
-          >Build</button>
-          <button
-            className={`ctrl-btn ${selectedAgent !== 'default' ? 'active' : ''}`}
-            onClick={() => setSelectedAgent(agents.find((a) => a.id !== 'default')?.id || 'plan')}
-            title="Plan mode - proposes changes"
-          >Plan</button>
-        </div>
-        <div className="ctrl-group ctrl-model">
-          <select
-            className="ctrl-select"
-            value={selectedProvider}
-            onChange={(e) => { setSelectedProvider(e.target.value); setSelectedModel(''); }}
-          >
-            <option value="">Provider</option>
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>{p.name || p.id}</option>
-            ))}
-          </select>
-          {selectedProvider && (
-            <select
-              className="ctrl-select"
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-            >
-              <option value="">Model</option>
-              {(() => {
-                const p = providers.find((p) => p.id === selectedProvider);
-                if (!p?.models) return null;
-                const items = Array.isArray(p.models) ? p.models : Object.values(p.models);
-                return items.map((m: any) => (
-                  <option key={m.id || m} value={m.id || m}>{m.name || m.id || m}</option>
-                ));
-              })()}
-            </select>
-          )}
-        </div>
-        <div className="ctrl-token-info">{sessionTokenInfo || '\u00A0'}</div>
-      </div>
-
       {currentSessionId ? (
         <div className="message-area">
           {messages.length === 0 && (
@@ -570,6 +683,7 @@ export function App() {
       )}
 
       {currentSessionId && (
+        <div className="composer">
         <div className="input-area" style={{ position: 'relative' }}>
         {cmdOpen && filteredCommands.length > 0 && (
           <div className="cmd-popup" ref={cmdPopupRef}>
@@ -599,6 +713,57 @@ export function App() {
           <button className="btn" onClick={handleSend} disabled={!inputText.trim() || !currentSessionId}>→</button>
         )}
       </div>
+        <div className="chat-controls">
+          <div className="ctrl-row ctrl-row-status">
+            <div className="ctrl-group mode-toggle">
+              <button
+                className={`ctrl-btn ${selectedAgent === 'default' ? 'active' : ''}`}
+                onClick={() => setSelectedAgent('default')}
+                title="Build mode - makes changes"
+              >Build</button>
+              <button
+                className={`ctrl-btn ${selectedAgent !== 'default' ? 'active' : ''}`}
+                onClick={() => setSelectedAgent(agents.find((a) => a.id !== 'default')?.id || 'plan')}
+                title="Plan mode - proposes changes"
+              >Plan</button>
+            </div>
+            <div className="ctrl-token-info">{sessionTokenInfo || '\u00A0'}</div>
+          </div>
+          <div className="ctrl-row ctrl-row-model">
+            <div className="ctrl-group model-controls">
+              <select
+                className="ctrl-select"
+                value={selectedProvider}
+                onChange={(e) => { setSelectedProvider(e.target.value); setSelectedModel(''); }}
+              >
+                <option value="">Provider</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name || p.id}</option>
+                ))}
+              </select>
+              {selectedProvider && (
+                <select
+                  className="ctrl-select"
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                >
+                  <option value="">Model</option>
+                  {(() => {
+                    const p = providers.find((p) => p.id === selectedProvider);
+                    if (!p?.models) return null;
+                    const items: any[] = Array.isArray(p.models) ? p.models : Object.values(p.models);
+                    return items
+                      .sort((a: any, b: any) => (a.name || a.id || a).localeCompare(b.name || b.id || b))
+                      .map((m: any) => (
+                        <option key={m.id || m} value={m.id || m}>{m.name || m.id || m}</option>
+                      ));
+                  })()}
+                </select>
+              )}
+            </div>
+          </div>
+        </div>
+        </div>
       )}
     </div>
   );

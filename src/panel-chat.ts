@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import { apiRequest } from './api/client';
 import { getServeUrl } from './serve';
 import { connectSSE, addSSEListener } from './sse-client';
+import { append } from './log';
 
 interface PartAccum {
   type: string;
@@ -225,18 +226,23 @@ export class ChatPanel implements vscode.WebviewViewProvider {
           sessionId: sid,
           busy: status?.type === 'busy',
         });
+        if (status?.type !== 'busy') {
+          void this._getMessages(webview, sid);
+        }
         break;
       }
       case 'session.updated': {
         const info = props.info as any;
         this._listSessions(webview);
-        // Forward context/token info if available
         if (info?.properties) {
+          append('Session', 'SSE properties: ' + JSON.stringify(info.properties).slice(0, 500));
           webview.postMessage({
             type: 'chat:sessionInfo',
             sessionId: sid,
             properties: info.properties,
           });
+        } else {
+          append('Session', 'SSE session.updated: no properties in info');
         }
         break;
       }
@@ -294,6 +300,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     try {
       const result = await apiRequest(url, 'GET', '/session');
       if (result.status === 200 && Array.isArray(result.data)) {
+        for (const s of result.data) {
+          append('Session', JSON.stringify({ id: s.id?.slice(0,8), tokens: s.tokens, cost: s.cost, model: s.model }));
+        }
         webview.postMessage({ type: 'chat:sessions', sessions: result.data });
       }
     } catch (err: unknown) {
@@ -332,8 +341,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
             .filter((p: any) => p.type === 'text' || p.type === 'reasoning')
             .map((p: any) => ({ type: p.type, text: p.text || '' })),
           timestamp: msg.info?.time?.created || 0,
-          model: msg.info?.model,
+          model: msg.info?.modelID || msg.info?.model?.id || msg.info?.model,
           provider: msg.info?.provider,
+          cost: msg.info?.cost,
+          tokens: msg.info?.tokens,
           stats: msg.info?.stats,
         }));
         webview.postMessage({ type: 'chat:messages', sessionId, messages });
