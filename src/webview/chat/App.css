@@ -86,6 +86,63 @@ body {
 
 .session-chip .del:hover { opacity: 1; }
 
+/* Controls bar */
+.chat-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--vscode-panel-border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.ctrl-group {
+  display: flex;
+  gap: 2px;
+}
+
+.ctrl-btn {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-panel-border);
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 2px;
+}
+
+.ctrl-btn.active {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border-color: var(--vscode-button-background);
+}
+
+.ctrl-btn:hover {
+  opacity: 0.85;
+}
+
+.ctrl-select {
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+  border: 1px solid var(--vscode-dropdown-border);
+  padding: 2px 4px;
+  font-size: 11px;
+  border-radius: 2px;
+  max-width: 140px;
+}
+
+.ctrl-model {
+  margin-left: auto;
+  gap: 4px;
+}
+
+.ctrl-token-info {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  white-space: nowrap;
+}
+
 /* Messages */
 .message-area {
   flex: 1;

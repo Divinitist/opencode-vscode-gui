@@ -20,6 +20,15 @@ interface ChatMsg {
   timestamp: number;
   done?: boolean;
   aborted?: boolean;
+  model?: string;
+  provider?: string;
+  stats?: { tokensIn?: number; tokensOut?: number; cost?: number };
+}
+
+interface ProviderInfo {
+  id: string;
+  name?: string;
+  models?: { id: string; name?: string }[];
 }
 
 const vscodeApi = acquireVsCodeApi();
@@ -71,8 +80,16 @@ export function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdIdx, setCmdIdx] = useState(0);
   const [thinkingVisible, setThinkingVisible] = useState(true);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [defaultModels, setDefaultModels] = useState<Record<string, string>>({});
+  const [agents, setAgents] = useState<{ id: string; name?: string }[]>([]);
+  const [selectedAgent, setSelectedAgent] = useState('default');
+  const [selectedProvider, setSelectedProvider] = useState('');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [sessionTokenInfo, setSessionTokenInfo] = useState<string>('');
   const msgEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const cmdPopupRef = useRef<HTMLDivElement>(null);
   const abortedRef = useRef(false);
 
   const slashCommands = useMemo(() => [
@@ -105,12 +122,42 @@ export function App() {
           setConnecting(false);
           if (msg.connected) {
             vscodeApi.postMessage({ type: 'chat:listSessions' });
+            vscodeApi.postMessage({ type: 'chat:getConfig' });
+            vscodeApi.postMessage({ type: 'chat:getAgents' });
           }
           break;
 
         case 'chat:sessions':
           setSessions(Array.isArray(msg.sessions) ? msg.sessions : []);
           break;
+
+        case 'chat:config': {
+          const cfg = msg.config as any;
+          if (cfg?.providers) setProviders(cfg.providers);
+          if (cfg?.default) setDefaultModels(cfg.default);
+          break;
+        }
+
+        case 'chat:agents': {
+          const ags = Array.isArray(msg.agents) ? msg.agents : [];
+          setAgents(ags);
+          if (ags.length > 0) setSelectedAgent(ags[0].id);
+          break;
+        }
+
+        case 'chat:sessionInfo': {
+          const props = msg.properties as Record<string, string> | undefined;
+          if (props) {
+            const parts: string[] = [];
+            if (props.model) parts.push(props.model);
+            if (props.agent) parts.push(`agent:${props.agent}`);
+            if (props.tokensIn || props.tokensOut) {
+              parts.push(`tokens:${props.tokensIn || '?'}→${props.tokensOut || '?'}`);
+            }
+            setSessionTokenInfo(parts.join(' · '));
+          }
+          break;
+        }
 
         case 'chat:sessionCreated':
           setCurrentSessionId(msg.sessionId);
@@ -125,6 +172,9 @@ export function App() {
                 parts: Array.isArray(m.parts) ? m.parts : [],
                 timestamp: m.timestamp || Date.now(),
                 done: true,
+                model: m.model,
+                provider: m.provider,
+                stats: m.stats,
               }))
             : [];
           setMessages(msgs);
@@ -221,6 +271,16 @@ export function App() {
     }
   }, [inputText]);
 
+  // Scroll active command into view when navigating with keyboard
+  useEffect(() => {
+    const popup = cmdPopupRef.current;
+    if (!popup) return;
+    const active = popup.querySelector('.cmd-item.active');
+    if (active) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  }, [cmdIdx, cmdOpen]);
+
   const handleCreateSession = useCallback(() => {
     vscodeApi.postMessage({ type: 'chat:createSession' });
   }, []);
@@ -291,6 +351,12 @@ export function App() {
           },
         ]);
         break;
+      case 'undo':
+        vscodeApi.postMessage({ type: 'chat:revertMessage', sessionId: currentSessionId });
+        break;
+      case 'redo':
+        vscodeApi.postMessage({ type: 'chat:unrevertMessage', sessionId: currentSessionId });
+        break;
       case 'export':
         vscodeApi.postMessage({ type: 'chat:exportSession', sessionId: currentSessionId });
         break;
@@ -324,8 +390,10 @@ export function App() {
       type: 'chat:sendMessage',
       sessionId: currentSessionId,
       text,
+      agent: selectedAgent,
+      model: selectedModel || undefined,
     });
-  }, [inputText, sending, currentSessionId, filteredCommands, cmdIdx, execSlash]);
+  }, [inputText, sending, currentSessionId, filteredCommands, cmdIdx, execSlash, selectedAgent, selectedModel]);
 
   const handleAbort = useCallback(() => {
     vscodeApi.postMessage({ type: 'chat:abort', sessionId: currentSessionId });
@@ -428,6 +496,52 @@ export function App() {
         </div>
       )}
 
+      {currentSessionId && (
+        <div className="chat-controls">
+          <div className="ctrl-group">
+            <button
+              className={`ctrl-btn ${selectedAgent === 'default' ? 'active' : ''}`}
+              onClick={() => setSelectedAgent('default')}
+              title="Build mode - makes changes"
+            >Build</button>
+            <button
+              className={`ctrl-btn ${selectedAgent !== 'default' ? 'active' : ''}`}
+              onClick={() => setSelectedAgent(agents.find((a) => a.id !== 'default')?.id || 'plan')}
+              title="Plan mode - proposes changes"
+            >Plan</button>
+          </div>
+          <div className="ctrl-group ctrl-model">
+            <select
+              className="ctrl-select"
+              value={selectedProvider}
+              onChange={(e) => { setSelectedProvider(e.target.value); setSelectedModel(''); }}
+            >
+              <option value="">Provider</option>
+              {providers.map((p) => (
+                <option key={p.id} value={p.id}>{p.name || p.id}</option>
+              ))}
+            </select>
+            {selectedProvider && (
+              <select
+                className="ctrl-select"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+              >
+                <option value="">Model</option>
+                {providers
+                  .find((p) => p.id === selectedProvider)
+                  ?.models?.map((m) => (
+                    <option key={m.id} value={m.id}>{m.name || m.id}</option>
+                  ))}
+              </select>
+            )}
+          </div>
+          {sessionTokenInfo && (
+            <div className="ctrl-token-info">{sessionTokenInfo}</div>
+          )}
+        </div>
+      )}
+
       <div className="message-area">
         {messages.length === 0 && (
           <div className="empty-state">
@@ -447,13 +561,12 @@ export function App() {
 
       <div className="input-area" style={{ position: 'relative' }}>
         {cmdOpen && filteredCommands.length > 0 && (
-          <div className="cmd-popup">
+          <div className="cmd-popup" ref={cmdPopupRef}>
             {filteredCommands.map((c, i) => (
               <div
                 key={c.name}
                 className={`cmd-item ${i === cmdIdx ? 'active' : ''}`}
                 onMouseDown={(e) => { e.preventDefault(); execSlash(c.name); }}
-                onMouseEnter={() => setCmdIdx(i)}
               >
                 <span className="cmd-name">/{c.name}</span>
                 <span className="cmd-desc">{c.desc}</span>

@@ -86,7 +86,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
           break;
         case 'chat:sendMessage':
           if (!message.sessionId || !message.text) break;
-          await this._sendMessage(webview, message.sessionId, message.text);
+          await this._sendMessage(webview, message.sessionId, message.text, message.model, message.agent);
           break;
         case 'chat:deleteSession':
           if (message.sessionId) {
@@ -99,6 +99,22 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         case 'chat:exportSession':
           if (message.sessionId) {
             await this._exportSession(webview, message.sessionId);
+          }
+          break;
+        case 'chat:getConfig':
+          await this._fetchConfig(webview);
+          break;
+        case 'chat:getAgents':
+          await this._fetchAgents(webview);
+          break;
+        case 'chat:revertMessage':
+          if (message.sessionId) {
+            await this._revertMessage(webview, message.sessionId);
+          }
+          break;
+        case 'chat:unrevertMessage':
+          if (message.sessionId) {
+            await this._unrevertMessage(webview, message.sessionId);
           }
           break;
       }
@@ -211,10 +227,19 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         });
         break;
       }
-      case 'session.updated':
-        // Refresh session list on any session update
+      case 'session.updated': {
+        const info = props.info as any;
         this._listSessions(webview);
+        // Forward context/token info if available
+        if (info?.properties) {
+          webview.postMessage({
+            type: 'chat:sessionInfo',
+            sessionId: sid,
+            properties: info.properties,
+          });
+        }
         break;
+      }
     }
   }
 
@@ -309,6 +334,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
             .filter((p: any) => p.type === 'text' || p.type === 'reasoning')
             .map((p: any) => ({ type: p.type, text: p.text || '' })),
           timestamp: msg.info?.time?.created || 0,
+          model: msg.info?.model,
+          provider: msg.info?.provider,
+          stats: msg.info?.stats,
         }));
         webview.postMessage({ type: 'chat:messages', sessionId, messages });
       }
@@ -330,7 +358,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
 
   // ── Send (async via SSE) ──────────────────────
 
-  private async _sendMessage(webview: vscode.Webview, sessionId: string, text: string) {
+  private async _sendMessage(webview: vscode.Webview, sessionId: string, text: string, model?: string, agent?: string) {
     const url = getServeUrl();
     if (!url) {
       webview.postMessage({ type: 'chat:error', message: 'opencode serve not connected' });
@@ -346,10 +374,13 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     });
 
     try {
-      // Use prompt_async — returns 204, response comes via SSE
-      await apiRequest(url, 'POST', `/session/${sessionId}/prompt_async`, {
+      const body: Record<string, unknown> = {
         parts: [{ type: 'text', text }],
-      });
+      };
+      if (agent) body.agent = agent;
+      if (model) body.model = model;
+      // Use prompt_async — returns 204, response comes via SSE
+      await apiRequest(url, 'POST', `/session/${sessionId}/prompt_async`, body);
     } catch (err: unknown) {
       webview.postMessage({ type: 'chat:error', message: String(err) });
     }
@@ -372,6 +403,57 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     } catch {
       // ignore
     }
+  }
+
+  // ── Config & Agents ───────────────────────────
+
+  private async _fetchConfig(webview: vscode.Webview) {
+    const url = getServeUrl();
+    if (!url) return;
+    try {
+      const result = await apiRequest(url, 'GET', '/config/providers');
+      if (result.status === 200) {
+        webview.postMessage({ type: 'chat:config', config: result.data });
+      }
+    } catch { /* ignore */ }
+  }
+
+  private async _fetchAgents(webview: vscode.Webview) {
+    const url = getServeUrl();
+    if (!url) return;
+    try {
+      const result = await apiRequest(url, 'GET', '/agent');
+      if (result.status === 200 && Array.isArray(result.data)) {
+        webview.postMessage({ type: 'chat:agents', agents: result.data });
+      }
+    } catch { /* ignore */ }
+  }
+
+  // ── Undo / Redo ───────────────────────────────
+
+  private async _revertMessage(webview: vscode.Webview, sessionId: string) {
+    const url = getServeUrl();
+    if (!url) return;
+    try {
+      // Revert the latest assistant message
+      const msgs = await apiRequest(url, 'GET', `/session/${sessionId}/message`);
+      if (msgs.status !== 200 || !Array.isArray(msgs.data)) return;
+      const lastAssistant = [...msgs.data].reverse().find((m: any) => m.info?.role === 'assistant');
+      if (!lastAssistant) return;
+      await apiRequest(url, 'POST', `/session/${sessionId}/revert`, {
+        messageID: lastAssistant.info.id,
+      });
+      this._getMessages(webview, sessionId);
+    } catch { /* ignore */ }
+  }
+
+  private async _unrevertMessage(webview: vscode.Webview, sessionId: string) {
+    const url = getServeUrl();
+    if (!url) return;
+    try {
+      await apiRequest(url, 'POST', `/session/${sessionId}/unrevert`);
+      this._getMessages(webview, sessionId);
+    } catch { /* ignore */ }
   }
 
   // ── Export ────────────────────────────────────
