@@ -83,10 +83,14 @@ export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [defaultModels, setDefaultModels] = useState<Record<string, string>>({});
   const [agents, setAgents] = useState<{ id: string; name?: string }[]>([]);
-  const [selectedAgent, setSelectedAgent] = useState('default');
-  const [selectedProvider, setSelectedProvider] = useState('');
-  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedAgent, setSelectedAgent_] = useState(() => (vscodeApi.getState() as any)?.agent || 'default');
+  const [selectedProvider, setSelectedProvider_] = useState(() => (vscodeApi.getState() as any)?.provider || '');
+  const [selectedModel, setSelectedModel_] = useState(() => (vscodeApi.getState() as any)?.model || '');
   const [sessionTokenInfo, setSessionTokenInfo] = useState<string>('');
+  const saveState = (patch: Record<string, string>) => vscodeApi.setState({ ...(vscodeApi.getState() as Record<string, string> || {}), ...patch });
+  const setSelectedAgent = (v: string) => { setSelectedAgent_(v); saveState({ agent: v }); };
+  const setSelectedProvider = (v: string) => { setSelectedProvider_(v); saveState({ provider: v }); };
+  const setSelectedModel = (v: string) => { setSelectedModel_(v); saveState({ model: v }); };
   const msgEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const cmdPopupRef = useRef<HTMLDivElement>(null);
@@ -141,20 +145,22 @@ export function App() {
         case 'chat:agents': {
           const ags = Array.isArray(msg.agents) ? msg.agents : [];
           setAgents(ags);
-          if (ags.length > 0) setSelectedAgent(ags[0].id);
+          if (ags.length > 0 && !(vscodeApi.getState() as any)?.agent) setSelectedAgent(ags[0].id);
           break;
         }
 
         case 'chat:sessionInfo': {
-          const props = msg.properties as Record<string, string> | undefined;
-          if (props) {
+          const p = msg.properties as Record<string, unknown> | undefined;
+          if (p) {
             const parts: string[] = [];
-            if (props.model) parts.push(props.model);
-            if (props.agent) parts.push(`agent:${props.agent}`);
-            if (props.tokensIn || props.tokensOut) {
-              parts.push(`tokens:${props.tokensIn || '?'}→${props.tokensOut || '?'}`);
+            if (p.model) parts.push(String(p.model));
+            if (p.agent) parts.push(`agent:${p.agent}`);
+            const ti = p.tokensIn ?? p.tokens_input ?? p.input_tokens ?? p.promptTokens;
+            const to = p.tokensOut ?? p.tokens_output ?? p.output_tokens ?? p.completionTokens;
+            if (ti != null || to != null) {
+              parts.push(`tokens:${ti ?? '?'}→${to ?? '?'}`);
             }
-            setSessionTokenInfo(parts.join(' · '));
+            if (parts.length > 0) setSessionTokenInfo(parts.join(' · '));
           }
           break;
         }
@@ -392,8 +398,9 @@ export function App() {
       text,
       agent: selectedAgent,
       model: selectedModel || undefined,
+      provider: selectedProvider || undefined,
     });
-  }, [inputText, sending, currentSessionId, filteredCommands, cmdIdx, execSlash, selectedAgent, selectedModel]);
+  }, [inputText, sending, currentSessionId, filteredCommands, cmdIdx, execSlash, selectedAgent, selectedModel, selectedProvider]);
 
   const handleAbort = useCallback(() => {
     vscodeApi.postMessage({ type: 'chat:abort', sessionId: currentSessionId });
@@ -496,70 +503,74 @@ export function App() {
         </div>
       )}
 
-      {currentSessionId && (
-        <div className="chat-controls">
-          <div className="ctrl-group">
-            <button
-              className={`ctrl-btn ${selectedAgent === 'default' ? 'active' : ''}`}
-              onClick={() => setSelectedAgent('default')}
-              title="Build mode - makes changes"
-            >Build</button>
-            <button
-              className={`ctrl-btn ${selectedAgent !== 'default' ? 'active' : ''}`}
-              onClick={() => setSelectedAgent(agents.find((a) => a.id !== 'default')?.id || 'plan')}
-              title="Plan mode - proposes changes"
-            >Plan</button>
-          </div>
-          <div className="ctrl-group ctrl-model">
+      <div className="chat-controls">
+        <div className="ctrl-group">
+          <button
+            className={`ctrl-btn ${selectedAgent === 'default' ? 'active' : ''}`}
+            onClick={() => setSelectedAgent('default')}
+            title="Build mode - makes changes"
+          >Build</button>
+          <button
+            className={`ctrl-btn ${selectedAgent !== 'default' ? 'active' : ''}`}
+            onClick={() => setSelectedAgent(agents.find((a) => a.id !== 'default')?.id || 'plan')}
+            title="Plan mode - proposes changes"
+          >Plan</button>
+        </div>
+        <div className="ctrl-group ctrl-model">
+          <select
+            className="ctrl-select"
+            value={selectedProvider}
+            onChange={(e) => { setSelectedProvider(e.target.value); setSelectedModel(''); }}
+          >
+            <option value="">Provider</option>
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>{p.name || p.id}</option>
+            ))}
+          </select>
+          {selectedProvider && (
             <select
               className="ctrl-select"
-              value={selectedProvider}
-              onChange={(e) => { setSelectedProvider(e.target.value); setSelectedModel(''); }}
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
             >
-              <option value="">Provider</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>{p.name || p.id}</option>
-              ))}
+              <option value="">Model</option>
+              {(() => {
+                const p = providers.find((p) => p.id === selectedProvider);
+                if (!p?.models) return null;
+                const items = Array.isArray(p.models) ? p.models : Object.values(p.models);
+                return items.map((m: any) => (
+                  <option key={m.id || m} value={m.id || m}>{m.name || m.id || m}</option>
+                ));
+              })()}
             </select>
-            {selectedProvider && (
-              <select
-                className="ctrl-select"
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-              >
-                <option value="">Model</option>
-                {providers
-                  .find((p) => p.id === selectedProvider)
-                  ?.models?.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name || m.id}</option>
-                  ))}
-              </select>
-            )}
-          </div>
-          {sessionTokenInfo && (
-            <div className="ctrl-token-info">{sessionTokenInfo}</div>
           )}
+        </div>
+        <div className="ctrl-token-info">{sessionTokenInfo || '\u00A0'}</div>
+      </div>
+
+      {currentSessionId ? (
+        <div className="message-area">
+          {messages.length === 0 && (
+            <div className="empty-state">
+              {!connected
+                ? '⏳ Connecting to opencode serve...'
+                : '💬 Start a conversation'}
+            </div>
+          )}
+
+          {messages.map((m) => (
+            <MessageView key={m.id} msg={m} thinkingVisible={thinkingVisible} />
+          ))}
+          <div ref={msgEndRef} />
+        </div>
+      ) : (
+        <div className="message-area">
+          <div className="empty-state">➕ Create a new session to begin</div>
         </div>
       )}
 
-      <div className="message-area">
-        {messages.length === 0 && (
-          <div className="empty-state">
-            {!connected
-              ? '⏳ Connecting to opencode serve...'
-              : currentSessionId
-                ? '💬 Start a conversation'
-                : '➕ Create a new session to begin'}
-          </div>
-        )}
-
-        {messages.map((m) => (
-          <MessageView key={m.id} msg={m} thinkingVisible={thinkingVisible} />
-        ))}
-        <div ref={msgEndRef} />
-      </div>
-
-      <div className="input-area" style={{ position: 'relative' }}>
+      {currentSessionId && (
+        <div className="input-area" style={{ position: 'relative' }}>
         {cmdOpen && filteredCommands.length > 0 && (
           <div className="cmd-popup" ref={cmdPopupRef}>
             {filteredCommands.map((c, i) => (
@@ -588,6 +599,7 @@ export function App() {
           <button className="btn" onClick={handleSend} disabled={!inputText.trim() || !currentSessionId}>→</button>
         )}
       </div>
+      )}
     </div>
   );
 }

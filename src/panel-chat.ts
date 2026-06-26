@@ -86,7 +86,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
           break;
         case 'chat:sendMessage':
           if (!message.sessionId || !message.text) break;
-          await this._sendMessage(webview, message.sessionId, message.text, message.model, message.agent);
+          await this._sendMessage(webview, message.sessionId, message.text, message.model, message.provider, message.agent);
           break;
         case 'chat:deleteSession':
           if (message.sessionId) {
@@ -264,16 +264,14 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       }
     };
 
-    // Debounce: flush immediately when done, otherwise batch rapid updates
+    // Debounce: flush immediately when done, otherwise batch rapid deltas
     if (state.done || done) {
-      if (state.timeout) {
-        clearTimeout(state.timeout);
-        state.timeout = null;
-      }
+      if (state.timeout) clearTimeout(state.timeout);
+      state.timeout = null;
       doFlush();
     } else {
       if (state.timeout) clearTimeout(state.timeout);
-      state.timeout = setTimeout(doFlush, 30);
+      state.timeout = setTimeout(doFlush, 35);
     }
   }
 
@@ -358,7 +356,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
 
   // ── Send (async via SSE) ──────────────────────
 
-  private async _sendMessage(webview: vscode.Webview, sessionId: string, text: string, model?: string, agent?: string) {
+  private async _sendMessage(webview: vscode.Webview, sessionId: string, text: string, model?: string, provider?: string, agent?: string) {
     const url = getServeUrl();
     if (!url) {
       webview.postMessage({ type: 'chat:error', message: 'opencode serve not connected' });
@@ -377,10 +375,12 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       const body: Record<string, unknown> = {
         parts: [{ type: 'text', text }],
       };
-      if (agent) body.agent = agent;
-      if (model) body.model = model;
-      // Use prompt_async — returns 204, response comes via SSE
-      await apiRequest(url, 'POST', `/session/${sessionId}/prompt_async`, body);
+      if (agent) body.agent = agent === 'default' ? undefined : agent;
+      if (model && provider) body.model = { modelID: model, providerID: provider };
+      const result = await apiRequest(url, 'POST', `/session/${sessionId}/prompt_async`, body);
+      if (result.status !== 204) {
+        webview.postMessage({ type: 'chat:error', message: `Server returned ${result.status}: ${JSON.stringify(result.data)}` });
+      }
     } catch (err: unknown) {
       webview.postMessage({ type: 'chat:error', message: String(err) });
     }
