@@ -3,6 +3,7 @@ import { initializeLogger, append } from './log';
 import { ApiTesterPanel } from './panel';
 import { ChatPanel } from './panel-chat';
 import { startServe, stopServe } from './serve';
+import { connectSSE } from './sse-client';
 
 export function activate(context: vscode.ExtensionContext) {
   initializeLogger();
@@ -10,7 +11,10 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Auto-start opencode serve (port 0, auto-detect)
   startServe().then((url) => {
-    if (url) append('SYSTEM', `Serve ready at ${url}`);
+    if (url) {
+      append('SYSTEM', `Serve ready at ${url}`);
+      connectSSE(url);
+    }
   }).catch((err) => {
     append('SYSTEM', `Failed to start serve: ${err.message}`);
   });

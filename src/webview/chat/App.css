@@ -290,6 +290,33 @@ body {
   cursor: not-allowed;
 }
 
+.btn-abort {
+  background: var(--vscode-inputValidation-errorBorder, #b71c1c);
+}
+
+.btn-abort:hover {
+  background: #d32f2f;
+}
+
+/* Streaming indicator */
+.message.streaming {
+  border-left-color: var(--vscode-textLink-activeForeground, #4fc3f7);
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  background: var(--vscode-textLink-activeForeground, #4fc3f7);
+  animation: blink 0.8s step-end infinite;
+  vertical-align: text-bottom;
+  margin-left: 1px;
+}
+
+@keyframes blink {
+  50% { opacity: 0; }
+}
+
 .btn-icon {
   background: transparent;
   border: 1px solid var(--vscode-button-secondaryBorder, transparent);
@@ -301,6 +328,66 @@ body {
 
 .btn-icon:hover {
   background: var(--vscode-toolbar-hoverBackground);
+}
+
+/* Aborted label */
+.aborted-label {
+  font-style: italic;
+  opacity: 0.6;
+  font-size: 11px;
+}
+
+/* Slash command popup */
+.cmd-popup {
+  position: absolute;
+  bottom: 100%;
+  left: 8px;
+  right: 8px;
+  max-height: 200px;
+  overflow-y: auto;
+  background: var(--vscode-dropdown-background);
+  border: 1px solid var(--vscode-dropdown-border);
+  border-radius: 4px;
+  margin-bottom: 4px;
+  z-index: 10;
+}
+
+.cmd-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.cmd-item.active {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
+.cmd-item:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.cmd-name {
+  font-weight: 600;
+  font-family: monospace;
+  flex-shrink: 0;
+}
+
+.cmd-desc {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  margin-left: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-item.active .cmd-desc {
+  color: var(--vscode-list-activeSelectionForeground);
+  opacity: 0.8;
 }
 
 /* Empty state */

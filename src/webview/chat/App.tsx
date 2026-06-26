@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './App.css';
@@ -18,39 +18,44 @@ interface ChatMsg {
   role: string;
   parts: Part[];
   timestamp: number;
+  done?: boolean;
+  aborted?: boolean;
 }
 
 const vscodeApi = acquireVsCodeApi();
 
-function PartView({ part }: { part: Part }) {
+function PartView({ part, showCursor }: { part: Part; showCursor?: boolean }) {
   if (part.type === 'reasoning') {
     return (
       <details className="thinking-block">
         <summary>🤔 Thinking</summary>
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{part.text}</ReactMarkdown>
+        {showCursor && <span className="streaming-cursor" />}
       </details>
     );
   }
-
   if (part.type === 'text') {
-    return <ReactMarkdown remarkPlugins={[remarkGfm]}>{part.text}</ReactMarkdown>;
+    return (
+      <>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{part.text}</ReactMarkdown>
+        {showCursor && <span className="streaming-cursor" />}
+      </>
+    );
   }
-
   return null;
 }
 
-function MessageView({ msg }: { msg: ChatMsg }) {
-  const relevantParts = msg.parts.filter(
-    (p) => p.type === 'text' || p.type === 'reasoning'
-  );
-
-  if (relevantParts.length === 0) return null;
+function MessageView({ msg, thinkingVisible }: { msg: ChatMsg; thinkingVisible: boolean }) {
+  const isStreaming = !msg.done && msg.role === 'assistant';
+  const relevant = msg.parts.filter((p) => p.type === 'text' || (p.type === 'reasoning' && thinkingVisible));
+  if (relevant.length === 0 && !isStreaming && !msg.aborted) return null;
 
   return (
-    <div className={`message ${msg.role === 'user' ? 'user' : 'assistant'}`}>
-      {relevantParts.map((part, i) => (
-        <PartView key={i} part={part} />
-      ))}
+    <div className={`message ${msg.role === 'user' ? 'user' : 'assistant'} ${isStreaming ? 'streaming' : ''}`}>
+      {msg.aborted
+        ? <div className="aborted-label">⏹ Response stopped</div>
+        : relevant.map((part, i) => <PartView key={i} part={part} showCursor={isStreaming && i === relevant.length - 1} />)
+      }
     </div>
   );
 }
@@ -63,7 +68,31 @@ export function App() {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdIdx, setCmdIdx] = useState(0);
+  const [thinkingVisible, setThinkingVisible] = useState(true);
   const msgEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const abortedRef = useRef(false);
+
+  const slashCommands = useMemo(() => [
+    { name: 'help', desc: 'Show help information' },
+    { name: 'new', desc: 'Start a new session (alias: /clear)' },
+    { name: 'clear', desc: 'Start a new session' },
+    { name: 'thinking', desc: 'Toggle thinking block visibility' },
+    { name: 'sessions', desc: 'List and switch sessions' },
+    { name: 'undo', desc: 'Undo last message' },
+    { name: 'redo', desc: 'Redo last undone message' },
+    { name: 'init', desc: 'Initialize project AGENTS.md' },
+    { name: 'connect', desc: 'Add a provider' },
+    { name: 'export', desc: 'Export conversation' },
+  ], []);
+
+  const filteredCommands = useMemo(() => {
+    if (!inputText.startsWith('/')) return [];
+    const query = inputText.slice(1).toLowerCase();
+    return slashCommands.filter((c) => c.name.startsWith(query));
+  }, [inputText, slashCommands]);
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
@@ -74,6 +103,9 @@ export function App() {
         case 'chat:status':
           setConnected(!!msg.connected);
           setConnecting(false);
+          if (msg.connected) {
+            vscodeApi.postMessage({ type: 'chat:listSessions' });
+          }
           break;
 
         case 'chat:sessions':
@@ -87,11 +119,12 @@ export function App() {
 
         case 'chat:messages': {
           const msgs: ChatMsg[] = Array.isArray(msg.messages)
-            ? msg.messages.map((m: any, i: number) => ({
-                id: m.id || `msg-${i}`,
+            ? msg.messages.map((m: any) => ({
+                id: m.id || '',
                 role: m.role || 'user',
-                parts: Array.isArray(m.parts) ? m.parts : [{ type: 'text', text: m.text || '' }],
+                parts: Array.isArray(m.parts) ? m.parts : [],
                 timestamp: m.timestamp || Date.now(),
+                done: true,
               }))
             : [];
           setMessages(msgs);
@@ -99,6 +132,8 @@ export function App() {
         }
 
         case 'chat:messageSent':
+          abortedRef.current = false;
+          setSending(true);
           setMessages((prev) => [
             ...prev,
             {
@@ -106,23 +141,47 @@ export function App() {
               role: 'user',
               parts: [{ type: 'text', text: msg.text }],
               timestamp: Date.now(),
+              done: true,
             },
           ]);
           break;
 
-        case 'chat:reply':
-          setSending(false);
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `reply-${Date.now()}`,
-              role: 'assistant',
-              parts: Array.isArray(msg.parts)
-                ? msg.parts
-                : [{ type: 'text', text: msg.text || '' }],
-              timestamp: Date.now(),
-            },
-          ]);
+        // ── SSE streaming ──────────────────────
+        case 'chat:streamUpdate': {
+          const streamId = msg.messageId || `stream-${Date.now()}`;
+          setMessages((prev) => {
+            const existing = prev.find((m) => m.id === streamId);
+            if (existing) {
+              if (existing.done) return prev;
+              return prev.map((m) =>
+                m.id === streamId
+                  ? { ...m, parts: msg.parts || [], done: !!msg.done }
+                  : m
+              );
+            }
+            // Don't create new messages after abort
+            if (abortedRef.current) return prev;
+            return [
+              ...prev,
+              {
+                id: streamId,
+                role: 'assistant',
+                parts: msg.parts || [],
+                timestamp: Date.now(),
+                done: !!msg.done,
+              },
+            ];
+          });
+          if (msg.done) setSending(false);
+          break;
+        }
+
+        case 'chat:sessionStatus':
+          if (!msg.busy) setSending(false);
+          break;
+
+        case 'chat:removeMessage':
+          setMessages((prev) => prev.filter((m) => m.id !== msg.messageId));
           break;
 
         case 'chat:error':
@@ -134,6 +193,7 @@ export function App() {
               role: 'assistant',
               parts: [{ type: 'text', text: `❌ ${msg.message}` }],
               timestamp: Date.now(),
+              done: true,
             },
           ]);
           break;
@@ -151,12 +211,23 @@ export function App() {
     msgEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
+  // Auto-resize textarea on mount and when sending clears it
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (ta) {
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+      ta.focus();
+    }
+  }, [inputText]);
+
   const handleCreateSession = useCallback(() => {
     vscodeApi.postMessage({ type: 'chat:createSession' });
   }, []);
 
   const handleSelectSession = useCallback((id: string) => {
     setCurrentSessionId(id);
+    setMessages([]);
     vscodeApi.postMessage({ type: 'chat:selectSession', sessionId: id });
   }, []);
 
@@ -165,9 +236,87 @@ export function App() {
     vscodeApi.postMessage({ type: 'chat:deleteSession', sessionId: id });
   }, []);
 
+  const execSlash = useCallback((cmd: string) => {
+    setInputText('');
+    setCmdOpen(false);
+    switch (cmd) {
+      case 'new':
+      case 'clear':
+        vscodeApi.postMessage({ type: 'chat:createSession' });
+        break;
+      case 'thinking':
+        setThinkingVisible((prev) => !prev);
+        break;
+      case 'sessions':
+        vscodeApi.postMessage({ type: 'chat:listSessions' });
+        break;
+      case 'help':
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `help-${Date.now()}`,
+            role: 'assistant',
+            parts: [{
+              type: 'text',
+              text: `**Commands**\n\n`
+                + slashCommands.map((c) => `- \`/${c.name}\` — ${c.desc}`).join('\n')
+                + `\n\nPress \`/\` in the input to see available commands.`,
+            }],
+            timestamp: Date.now(),
+            done: true,
+          },
+        ]);
+        break;
+      case 'init':
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `info-${Date.now()}`,
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'Run \`/init\` in the TUI to set up AGENTS.md. This feature is not available in the chat panel yet.' }],
+            timestamp: Date.now(),
+            done: true,
+          },
+        ]);
+        break;
+      case 'connect':
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `info-${Date.now()}`,
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'Run \`/connect\` in the TUI or visit https://opencode.ai/auth to add a provider.' }],
+            timestamp: Date.now(),
+            done: true,
+          },
+        ]);
+        break;
+      case 'export':
+        vscodeApi.postMessage({ type: 'chat:exportSession', sessionId: currentSessionId });
+        break;
+      default:
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `cmd-${Date.now()}`,
+            role: 'assistant',
+            parts: [{ type: 'text', text: `Unknown command: \`/${cmd}\`. Type \`/help\` for available commands.` }],
+            timestamp: Date.now(),
+            done: true,
+          },
+        ]);
+    }
+  }, [currentSessionId, slashCommands]);
+
   const handleSend = useCallback(() => {
     const text = inputText.trim();
     if (!text || sending) return;
+
+    // Slash command
+    if (text.startsWith('/') && filteredCommands.length > 0) {
+      execSlash(filteredCommands[cmdIdx]?.name || text.slice(1));
+      return;
+    }
 
     setSending(true);
     setInputText('');
@@ -176,16 +325,67 @@ export function App() {
       sessionId: currentSessionId,
       text,
     });
-  }, [inputText, sending, currentSessionId]);
+  }, [inputText, sending, currentSessionId, filteredCommands, cmdIdx, execSlash]);
+
+  const handleAbort = useCallback(() => {
+    vscodeApi.postMessage({ type: 'chat:abort', sessionId: currentSessionId });
+    abortedRef.current = true;
+    setSending(false);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.role === 'assistant' && !m.done
+          ? { ...m, done: true, parts: [], aborted: true }
+          : m
+      )
+    );
+  }, [currentSessionId]);
+
+  const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setInputText(val);
+    // Auto-resize
+    const ta = e.target;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+    // Slash command popup
+    if (val.startsWith('/')) {
+      setCmdOpen(true);
+      setCmdIdx(0);
+    } else {
+      setCmdOpen(false);
+    }
+  }, []);
 
   const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (cmdOpen && filteredCommands.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setCmdIdx((prev) => (prev + 1) % filteredCommands.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setCmdIdx((prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length);
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault();
+          execSlash(filteredCommands[cmdIdx].name);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setCmdOpen(false);
+          return;
+        }
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         handleSend();
       }
     },
-    [handleSend]
+    [handleSend, cmdOpen, filteredCommands, cmdIdx, execSlash]
   );
 
   const currentSession = sessions.find((s) => s.id === currentSessionId);
@@ -202,11 +402,7 @@ export function App() {
             OpenCode Chat
           </h2>
           <div className="header-actions">
-            <button
-              className="btn-icon"
-              title="Refresh sessions"
-              onClick={() => vscodeApi.postMessage({ type: 'chat:listSessions' })}
-            >↻</button>
+            <button className="btn-icon" title="Refresh" onClick={() => vscodeApi.postMessage({ type: 'chat:listSessions' })}>↻</button>
             <button className="btn-icon" title="New session" onClick={handleCreateSession}>+</button>
           </div>
         </div>
@@ -244,25 +440,40 @@ export function App() {
         )}
 
         {messages.map((m) => (
-          <MessageView key={m.id} msg={m} />
+          <MessageView key={m.id} msg={m} thinkingVisible={thinkingVisible} />
         ))}
         <div ref={msgEndRef} />
       </div>
 
-      <div className="input-area">
+      <div className="input-area" style={{ position: 'relative' }}>
+        {cmdOpen && filteredCommands.length > 0 && (
+          <div className="cmd-popup">
+            {filteredCommands.map((c, i) => (
+              <div
+                key={c.name}
+                className={`cmd-item ${i === cmdIdx ? 'active' : ''}`}
+                onMouseDown={(e) => { e.preventDefault(); execSlash(c.name); }}
+                onMouseEnter={() => setCmdIdx(i)}
+              >
+                <span className="cmd-name">/{c.name}</span>
+                <span className="cmd-desc">{c.desc}</span>
+              </div>
+            ))}
+          </div>
+        )}
         <textarea
+          ref={textareaRef}
           value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
+          onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           placeholder={currentSessionId ? 'Type a message... (Enter to send)' : 'Create a session first'}
           disabled={!currentSessionId || sending}
-          rows={1}
         />
-        <button
-          className="btn"
-          onClick={handleSend}
-          disabled={!inputText.trim() || !currentSessionId || sending}
-        >{sending ? '...' : '→'}</button>
+        {sending ? (
+          <button className="btn btn-abort" onClick={handleAbort}>■</button>
+        ) : (
+          <button className="btn" onClick={handleSend} disabled={!inputText.trim() || !currentSessionId}>→</button>
+        )}
       </div>
     </div>
   );
