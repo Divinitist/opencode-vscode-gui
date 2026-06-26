@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 
-const LOG_PATH = 'D:\\Projects\\OpenVSCode\\log.txt';
+const LOG_PATH = 'D:\\Projects\\opencode-vscode-gui\\log.txt';
 
 export function initializeLogger() {
   append('SYSTEM', `Logger initialized at ${LOG_PATH}`);

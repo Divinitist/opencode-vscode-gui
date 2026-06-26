@@ -1,5 +1,5 @@
 {
-  "name": "opencode-api-tester",
+  "name": "opencode-vscode-gui",
   "displayName": "OpenCode API Tester",
   "description": "GUI API tester for opencode serve",
   "version": "0.1.0",
